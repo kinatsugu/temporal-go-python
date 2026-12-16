@@ -6,6 +6,7 @@
 - Go SDK `go.temporal.io/sdk` v1.53.0（Go 1.26）
 - Python SDK `temporalio` 1.38.0（Python 3.13、uv）
 - Temporal CLI v1.10.4（開発用サーバー `temporal server start-dev`）
+- Step Functions 版: AWS SDK for Go v2（sfn / sqs v1.55.1）、AWS Emulator（GitHub main `3490203`、2026-12-16）
 
 Go と Python の書き方の対応は [docs/cheatsheet.md](docs/cheatsheet.md) にまとめました。
 
