@@ -56,3 +56,28 @@ jobs:
       - run: ./scripts/e2e.sh
       - if: failure()
         run: tail -n 100 .e2e-logs/*.log
+
+  sfn:
+    # AWS Emulator を立てて、Step Functions 版の注文処理を確かめる
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: Install AWS Emulator
+        run: |
+          curl -fsSLo aws-emulator.deb https://downloads.aws.com/aws-emulator/packages/aws-emulator/LTS/latest/aws-emulator_amd64.deb
+          sudo apt-get install -y ./aws-emulator.deb
+          aws-emulator -v
+      - name: Start AWS Emulator
+        run: |
+          aws-emulator --telemetry off > aws-emulator.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fs --cacert "$HOME/.aws/emulator/9297/ca.pem" https://127.0.0.1:9297/__admin/health && break
+            sleep 1
+          done
+      - run: make test-sfn
+      - if: failure()
+        run: tail -n 100 aws-emulator.log
