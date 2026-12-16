@@ -158,6 +158,48 @@ Python はクラスのフィールドに持ち、シグナルやクエリをメ�
 Go のテスト環境はプロセスの中で完結するので、CI で何も用意しなくて済みます。
 Python は時間を早送りするための専用サーバーを起動します。
 
+## AWS のサービスとの使い分け
+
+AWS にも途中から再開できるワークフローを作るサービスがあります。
+代表は Step Functions です。2025年12月には Lambda の中で同じことができる Lambda durable functions も出ました。
+
+### Temporal と Step Functions を比べる
+
+| | Temporal | Step Functions（Standard） |
+| --- | --- | --- |
+| 流れの書き方 | Go や Python のふつうのコード | Amazon States Language（JSON / YAML）。画面で図を描いて作ることもできる |
+| 動かす場所 | どこでも（AWS、ほかのクラウド、自社のサーバー） | AWS だけ |
+| 運用 | Temporal のサーバーを自分で動かすか、Temporal Cloud を契約する | AWS が運用する。サーバーの面倒を見なくてよい |
+| 料金 | 自前のサーバー代、または Temporal Cloud の利用料 | 状態が1つ進むごとの従量課金 |
+| AWS のサービスとの連携 | アクティビティの中で SDK を使って自分で呼ぶ | 220以上のサービスを、コードを書かずに直接呼べる |
+| 1回の実行の上限 | 履歴は 51,200 イベントか 50MB まで。1つのデータは 2MB まで | 履歴は 25,000 イベントまで。入出力は 256KiB まで。実行時間は1年まで |
+| テスト | 時計を早送りするテストを手元で動かせる（この検証の5） | TestState API で状態ごとに試せる（AWS の API を呼ぶ）。手元で動かす Step Functions Local はサポート対象外 |
+
+### どれを選ぶか
+
+AWS のサービスどうしをつなぐだけで、分岐も少ないなら Step Functions で十分です。
+サーバーの運用がいらず、S3 や DynamoDB などをコードなしで呼べるのが強みです。
+
+Temporal が向いているのは、次のような場面です。
+
+- 分岐やループ、待ち時間が多い業務の流れを、ふつうのコードとして書いてテストしたい
+- 「24時間待って期限切れ」のような時間の絡む処理を、ユニットテストで確かめたい
+- AWS 以外のクラウドや自社のサーバーでも同じ仕組みを動かしたい
+- 1回の実行で扱うイベントやデータが、Step Functions の上限を超えそう
+
+その中間が Lambda durable functions です。
+流れをコードで書けて、サーバーの運用は AWS に任せられます。
+仕組みは Temporal と同じ「チェックポイントを記録して、最初から再生する」方式です。
+そのため、この検証で分かった決定性の注意点（現在時刻や乱数を直接使わない、処理の順番を変えるとリプレイが食い違う）は、durable functions でもそのまま当てはまります。
+
+参考にした資料は次のとおりです。
+[Step Functions のワークフローの種類](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html)、
+[Step Functions のクォータ](https://docs.aws.amazon.com/step-functions/latest/dg/limits.html)、
+[Step Functions のテスト](https://docs.aws.amazon.com/step-functions/latest/dg/test-and-debug.html)、
+[Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html)、
+[Temporal の実行の上限](https://docs.temporal.io/workflow-execution/limits)、
+[Temporal のデータサイズの上限](https://docs.temporal.io/troubleshooting/blob-size-limit-error)
+
 ## 動かし方
 
 必要なもの: Go 1.26 以上、[uv](https://docs.astral.sh/uv/)、[Temporal CLI](https://docs.temporal.io/cli)
