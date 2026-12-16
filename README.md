@@ -6,6 +6,7 @@
 - Go SDK `go.temporal.io/sdk` v1.53.0（Go 1.26）
 - Python SDK `temporalio` 1.38.0（Python 3.13、uv）
 - Temporal CLI v1.10.4（開発用サーバー `temporal server start-dev`）
+- Step Functions 版: AWS SDK for Go v2（sfn / sqs v1.55.1）、AWS Emulator（GitHub main `3490203`、2026-12-16）
 
 Go と Python の書き方の対応は [docs/cheatsheet.md](docs/cheatsheet.md) にまとめました。
 
@@ -173,7 +174,7 @@ AWS にも途中から再開できるワークフローを作るサービスが�
 | 料金 | 自前のサーバー代、または Temporal Cloud の利用料 | 状態が1つ進むごとの従量課金 |
 | AWS のサービスとの連携 | アクティビティの中で SDK を使って自分で呼ぶ | 220以上のサービスを、コードを書かずに直接呼べる |
 | 1回の実行の上限 | 履歴は 51,200 イベントか 50MB まで。1つのデータは 2MB まで | 履歴は 25,000 イベントまで。入出力は 256KiB まで。実行時間は1年まで |
-| テスト | 時計を早送りするテストを手元で動かせる（この検証の5） | TestState API で状態ごとに試せる（AWS の API を呼ぶ）。手元で動かす Step Functions Local はサポート対象外 |
+| テスト | 時計を早送りするテストを手元で動かせる（この検証の5） | TestState API で状態ごとに試せる（AWS の API を呼ぶ）。2026年11月に出た AWS Emulator を使えば、手元でも実行できる（下の「同じ注文処理を Step Functions で組む」） |
 
 ### どれを選ぶか
 
@@ -191,6 +192,70 @@ Temporal が向いているのは、次のような場面です。
 流れをコードで書けて、サーバーの運用は AWS に任せられます。
 仕組みは Temporal と同じ「チェックポイントを記録して、最初から再生する」方式です。
 そのため、この検証で分かった決定性の注意点（現在時刻や乱数を直接使わない、処理の順番を変えるとリプレイが食い違う）は、durable functions でもそのまま当てはまります。
+
+### 同じ注文処理を Step Functions で組む
+
+表で比べるだけでなく、同じ注文処理を Step Functions でも組んで、同じシナリオを確かめました（[go/sfnorder](go/sfnorder)）。
+本物の AWS ではなく、AWS が2026年11月に公開した [AWS Emulator](https://github.com/aws/aws-emulator) を手元で動かして相手にしています。
+エミュレーターは AWS の API をまねするプログラムで、AWS のアカウントがなくても SDK の呼び出しを受け付けます。
+
+#### 組み方
+
+流れは [order.asl.json](go/sfnorder/order.asl.json) に Amazon States Language で書きました。
+Temporal ではワークフローを Go のコードで書きましたが、こちらは JSON で「状態」と「次に進む先」を並べます。
+
+アクティビティに当たる処理は、Go のワーカーが受け持ちます。
+ステートマシンは各ステップで SQS に「仕事」を置き、ワーカーが結果を返すまで待ちます（`.waitForTaskToken`）。
+仕事にはトークンが付いていて、ワーカーはそのトークンを付けて `SendTaskSuccess` か `SendTaskFailure` を呼びます。
+Temporal のワーカーがタスクキューから仕事を取りに行くのと、ほぼ同じ形です。
+
+| Temporal 版 | Step Functions 版 |
+| --- | --- |
+| リトライポリシー | 状態ごとの `Retry` |
+| リトライしないエラー（`NewNonRetryableApplicationError`） | `Retry` で `MaxAttempts: 0` にしたエラー名 |
+| 失敗したら在庫を戻す（サガ） | `Catch` で取り消し用の状態へ進む |
+| 承認のシグナルを24時間待つ | 承認用キューに依頼を置き、`TimeoutSecondsPath` まで待つ |
+| `activity.GetInfo(ctx).Attempt` | `$$.State.RetryCount`（0から数える） |
+
+#### 確かめたこと
+
+テストは9本で、すべて通りました（約13秒）。
+
+| シナリオ | 結果 |
+| --- | --- |
+| 少額の注文 | COMPLETED |
+| `flaky` のカード | 決済が2回失敗し、3回目で成功。ワーカーには `try` もループもない |
+| `declined` のカード | リトライせずに在庫を戻して CANCELLED |
+| 数量が0の注文 | リトライせずに実行ごと失敗（FAILED） |
+| 承認を却下 | 在庫を戻して CANCELLED |
+| 承認の期限切れ（2秒にして確認） | 在庫を戻して CANCELLED |
+| ワーカーを止めている間に承認 | 決済の仕事がキューで待ち、ワーカーを再開すると COMPLETED |
+| 発送の仕事を受け取ったワーカーが、返事をせずに落ちる | SQS が仕事をもう一度届け、COMPLETED。発送は2回受け取った |
+| 決済の結果を返したあと、メッセージを消す前に落ちる | 同じ仕事がもう一度届くが、トークンはもう使えないので2回目の結果は捨てられる |
+
+最後の2つは、Temporal の「少なくとも1回は実行される」と同じ性質です。
+Step Functions 版では、それを SQS が受け持ちます。
+ワーカーが落ちて返事がないと、SQS は一定時間（可視性タイムアウト）のあとで同じ仕事を届け直します。
+そのため、こちらでも決済や発送は注文IDをキーにして「2回目は何もしない」ように作る必要があります。
+
+作ってみて分かったことは次のとおりです。
+
+- **流れの書き方がまったく違う。**
+  Temporal は `if` やループをそのまま書けます。
+  Step Functions は分岐ごとに Choice の状態を、取り消しの理由ごとに Pass の状態を足すので、状態が13個になりました。
+  一方で、どこでリトライして、どこで取り消すかが JSON に全部書いてあるので、流れを図として追いやすくなります。
+- **24時間待つテストを早送りできない。**
+  Temporal のテスト環境は時計を早送りできますが、エミュレーターは本当に待ちます。
+  そこで期限を入力で渡せるようにして（`TimeoutSecondsPath`）、テストでは2秒にしました。
+- **ワーカーは「トークンがもう使えない」エラーを無視する必要がある。**
+  これを入れる前は、届け直された仕事の返事がエラーになってワーカーが止まりました。
+- **権限まで確かめられる。**
+  エミュレーターも、ステートマシンのIAMロールに `sqs:SendMessage` がないとタスクを失敗させました。
+  そのため、テストではロールと権限も作っています（[sfnorder.go](go/sfnorder/sfnorder.go) の `createRole`）。
+
+エミュレーターはまだ新しく、すべてが AWS と同じに動くわけではありません。
+たとえば Step Functions から Lambda を呼ぶ形には、未解決の不具合がいくつか報告されています（[issues/](https://github.com/aws/aws-emulator/tree/main/issues/things-that-do-not-work)）。
+今回は SQS とワーカーだけで組んだので、その影響は受けていません。
 
 参考にした資料は次のとおりです。
 [Step Functions のワークフローの種類](https://docs.aws.amazon.com/step-functions/latest/dg/choosing-workflow-type.html)、
@@ -215,6 +280,19 @@ make dev-server
 make e2e
 ```
 
+Step Functions 版は、[AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started.html) を起動してから動かします。
+Linux はパッケージ、Mac と Windows は Docker で動かせます。
+
+```sh
+# ターミナル1: エミュレーター（https://127.0.0.1:9297）
+aws-emulator
+
+# ターミナル2: Step Functions 版のテスト（scripts/aws-emulator-env.sh で接続先を切り替える）
+make test-sfn
+```
+
+ふつうの `make test` では、エミュレーターがいないので Step Functions 版のテストは飛ばします。
+
 ワーカーと注文の開始を手で試す場合は次のとおりです。
 
 ```sh
@@ -234,12 +312,14 @@ temporal workflow result -w order-100
 ```text
 go/
   order/              ワークフロー・アクティビティ・テスト（testdata/ に記録した履歴）
+  sfnorder/           同じ注文処理の Step Functions 版（流れ・ワーカー・AWS Emulator を相手にしたテスト）
   cmd/worker/         ワーカー（orders-go キュー）
   cmd/starter/        注文を開始するコマンド
 python/
   src/order_py/       ワークフロー・アクティビティ・ワーカー・starter（orders-py キュー）
   tests/              テスト（testdata/ に記録した履歴）
 scripts/e2e.sh        本物のサーバーで5つのシナリオを確かめるスクリプト
+scripts/aws-emulator-env.sh  AWS SDK の接続先を AWS Emulator に切り替える環境変数
 docs/cheatsheet.md    Go / Python の書き方早見表
 ```
 
@@ -250,3 +330,4 @@ GitHub Actions で次の3つを動かしています。
 - `go`: gofmt、go vet、テスト（`-race` 付き）
 - `python`: ruff、pytest
 - `e2e`: 開発用サーバーを立てて `scripts/e2e.sh` を実行
+- `sfn`: AWS Emulator を立てて、Step Functions 版のテスト（`make test-sfn`）を実行
