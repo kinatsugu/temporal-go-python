@@ -1,0 +1,166 @@
+{
+  "Comment": "Temporal版（go/order/workflow.go）と同じ注文処理。各ステップはSQSに仕事を置き、ワーカーがSendTaskSuccess/Failureで結果を返すまで待つ。",
+  "StartAt": "ReserveInventory",
+  "States": {
+    "ReserveInventory": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${TaskQueueUrl}",
+        "MessageBody": {
+          "activity": "ReserveInventory",
+          "order.$": "$",
+          "attempt.$": "$$.State.RetryCount",
+          "token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": 10,
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["InvalidOrder"], "MaxAttempts": 0 },
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "BackoffRate": 2, "MaxDelaySeconds": 10, "MaxAttempts": 4 }
+      ],
+      "Next": "NeedsApproval"
+    },
+    "NeedsApproval": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.amount", "NumericGreaterThanEquals": 10000, "Next": "WaitForApproval" }
+      ],
+      "Default": "ChargePayment"
+    },
+    "WaitForApproval": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${ApprovalQueueUrl}",
+        "MessageBody": {
+          "order_id.$": "$.id",
+          "amount.$": "$.amount",
+          "token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSecondsPath": "$.approval_timeout_seconds",
+      "ResultPath": "$.approval",
+      "Catch": [
+        { "ErrorEquals": ["States.Timeout"], "ResultPath": "$.error", "Next": "ApprovalExpired" }
+      ],
+      "Next": "IsApproved"
+    },
+    "IsApproved": {
+      "Type": "Choice",
+      "Choices": [
+        { "Variable": "$.approval.approved", "BooleanEquals": true, "Next": "ChargePayment" }
+      ],
+      "Default": "ApprovalRejected"
+    },
+    "ChargePayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${TaskQueueUrl}",
+        "MessageBody": {
+          "activity": "ChargePayment",
+          "order.$": "$",
+          "attempt.$": "$$.State.RetryCount",
+          "token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": 10,
+      "ResultPath": "$.receipt",
+      "Retry": [
+        { "ErrorEquals": ["PaymentDeclined"], "MaxAttempts": 0 },
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "BackoffRate": 2, "MaxDelaySeconds": 10, "MaxAttempts": 4 }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["PaymentDeclined"], "ResultPath": "$.error", "Next": "PaymentDeclined" },
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "PaymentFailed" }
+      ],
+      "Next": "ShipOrder"
+    },
+    "ShipOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${TaskQueueUrl}",
+        "MessageBody": {
+          "activity": "ShipOrder",
+          "order.$": "$",
+          "attempt.$": "$$.State.RetryCount",
+          "token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": 10,
+      "ResultPath": "$.tracking_id",
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "BackoffRate": 2, "MaxDelaySeconds": 10, "MaxAttempts": 4 }
+      ],
+      "Next": "Completed"
+    },
+    "Completed": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "COMPLETED",
+        "reason": "",
+        "tracking_id.$": "$.tracking_id",
+        "charged_by.$": "$.receipt.charged_by",
+        "payment_attempt.$": "$.receipt.attempt"
+      },
+      "End": true
+    },
+    "ApprovalExpired": {
+      "Type": "Pass",
+      "Parameters": { "reason": "承認の期限が切れました" },
+      "ResultPath": "$.cancel",
+      "Next": "ReleaseInventory"
+    },
+    "ApprovalRejected": {
+      "Type": "Pass",
+      "Parameters": { "reason.$": "States.Format('承認されませんでした: {}', $.approval.by)" },
+      "ResultPath": "$.cancel",
+      "Next": "ReleaseInventory"
+    },
+    "PaymentDeclined": {
+      "Type": "Pass",
+      "Parameters": { "reason": "決済が断られました" },
+      "ResultPath": "$.cancel",
+      "Next": "ReleaseInventory"
+    },
+    "PaymentFailed": {
+      "Type": "Pass",
+      "Parameters": { "reason.$": "States.Format('決済に失敗しました: {}', $.error.Cause)" },
+      "ResultPath": "$.cancel",
+      "Next": "ReleaseInventory"
+    },
+    "ReleaseInventory": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${TaskQueueUrl}",
+        "MessageBody": {
+          "activity": "ReleaseInventory",
+          "order.$": "$",
+          "attempt.$": "$$.State.RetryCount",
+          "token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": 10,
+      "ResultPath": null,
+      "Retry": [
+        { "ErrorEquals": ["States.ALL"], "IntervalSeconds": 1, "BackoffRate": 2, "MaxDelaySeconds": 10, "MaxAttempts": 4 }
+      ],
+      "Next": "Cancelled"
+    },
+    "Cancelled": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "CANCELLED",
+        "reason.$": "$.cancel.reason",
+        "tracking_id": "",
+        "charged_by": "",
+        "payment_attempt": 0
+      },
+      "End": true
+    }
+  }
+}

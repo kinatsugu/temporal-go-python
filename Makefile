@@ -1,4 +1,4 @@
-.PHONY: test test-go test-py lint e2e dev-server
+.PHONY: test test-go test-py test-sfn lint e2e dev-server
 
 test: test-go test-py
 
@@ -19,3 +19,7 @@ dev-server:
 # dev-server を起動した状態で実行する
 e2e:
 	./scripts/e2e.sh
+
+# AWS Emulator を起動した状態で実行する（Step Functions 版の注文処理）
+test-sfn:
+	. ./scripts/aws-emulator-env.sh && cd go && go test -count=1 -v ./sfnorder/
