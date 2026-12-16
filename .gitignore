@@ -1,0 +1,6 @@
+.bin/
+.e2e-logs/
+python/.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
