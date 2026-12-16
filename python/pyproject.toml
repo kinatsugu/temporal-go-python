@@ -1,0 +1,33 @@
+[project]
+name = "order-py"
+version = "0.1.0"
+description = "Temporal の注文処理ワークフロー（Python版）"
+requires-python = ">=3.13"
+dependencies = [
+    "temporalio==1.38.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# 行の長さは ruff format に任せる（日本語は1文字を幅2で数えるため）
+ignore = ["E501"]
